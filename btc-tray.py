@@ -4,189 +4,201 @@ from PIL import Image, ImageDraw  # type: ignore
 import threading
 import time
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
+from functools import lru_cache
+
+# ── Constants ────────────────────────────────────────────────────────────────
+UPDATE_INTERVAL_MINUTES = 15
+REQUEST_TIMEOUT = 10
+MAX_ERRORS_BEFORE_WARN = 3
+ICON_SIZE = 64
+ICON_MARGIN = 4
+
+COLORS = {
+    "up":      (0, 200, 0),
+    "down":    (220, 0, 0),
+    "neutral": (255, 200, 0),
+    "error":   (255, 165, 0),
+    "loading": (128, 128, 128),
+}
+
+COINGECKO_BASE = "https://api.coingecko.com/api/v3"
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+# ── Icon cache ────────────────────────────────────────────────────────────────
+@lru_cache(maxsize=len(COLORS))
+def create_icon(color: tuple) -> Image.Image:
+    """Create a cached circular icon for a given RGB color."""
+    img = Image.new("RGBA", (ICON_SIZE, ICON_SIZE), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.ellipse(
+        [ICON_MARGIN, ICON_MARGIN, ICON_SIZE - ICON_MARGIN, ICON_SIZE - ICON_MARGIN],
+        fill=color,
+    )
+    return img.copy()  # return a copy so PIL doesn't mutate the cached original
 
 
-def get_price():
+# ── Price fetching ────────────────────────────────────────────────────────────
+_session = requests.Session()
+_session.headers.update(HEADERS)
+
+
+def get_price() -> tuple[float | None, float | None, float | None]:
+    """
+    Fetch BTC current price and yesterday's close in a single session.
+    Returns (current_price, yesterday_close, change_percent) or (None, None, None).
+    """
     try:
-        headers = {'User-Agent': 'Mozilla/5.0'}
+        # Batch both requests concurrently using threads
+        results = {}
+        errors = []
 
-        # قیمت فعلی
-        current = requests.get(
-            "https://api.coingecko.com/api/v3/simple/price",
-            params={
-                "ids": "bitcoin",
-                "vs_currencies": "usd"
-            },
-            timeout=10,
-            headers=headers
-        )
-        current.raise_for_status()
-        current_price = float(current.json()["bitcoin"]["usd"])
+        def fetch_current():
+            resp = _session.get(
+                f"{COINGECKO_BASE}/simple/price",
+                params={"ids": "bitcoin", "vs_currencies": "usd"},
+                timeout=REQUEST_TIMEOUT,
+            )
+            resp.raise_for_status()
+            results["current"] = float(resp.json()["bitcoin"]["usd"])
 
-        # قیمت بسته شدن دیروز
-        history = requests.get(
-            "https://api.coingecko.com/api/v3/coins/bitcoin/market_chart",
-            params={
-                "vs_currency": "usd",
-                "days": 2,
-                "interval": "daily"
-            },
-            timeout=10,
-            headers=headers
-        )
-        history.raise_for_status()
+        def fetch_history():
+            resp = _session.get(
+                f"{COINGECKO_BASE}/coins/bitcoin/market_chart",
+                params={"vs_currency": "usd", "days": 2, "interval": "daily"},
+                timeout=REQUEST_TIMEOUT,
+            )
+            resp.raise_for_status()
+            prices = resp.json()["prices"]
+            if len(prices) >= 2:
+                results["yesterday"] = float(prices[-2][1])
 
-        prices = history.json()["prices"]
+        threads = [
+            threading.Thread(target=fetch_current, daemon=True),
+            threading.Thread(target=fetch_history, daemon=True),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
 
-        if len(prices) >= 2:
-            yesterday_close = float(prices[-2][1])
-            change_percent = ((current_price - yesterday_close) / yesterday_close) * 100
-            return current_price, yesterday_close, change_percent
+        current = results.get("current")
+        yesterday = results.get("yesterday")
 
-        return current_price, current_price, 0
+        if current is None:
+            return None, None, None
+
+        if yesterday is None:
+            return current, current, 0.0
+
+        change = ((current - yesterday) / yesterday) * 100
+        return current, yesterday, change
 
     except Exception as e:
-        print(f"Error fetching price: {e}")
+        print(f"[{_now()}] Error fetching price: {e}")
         return None, None, None
 
 
-def create_icon(color):
-    """ساخت آیکون دایره‌ای ساده"""
-    size = 64
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    margin = 4
-    draw.ellipse(
-        [margin, margin, size - margin, size - margin],
-        fill=color
-    )
-
-    return img
+# ── Helpers ───────────────────────────────────────────────────────────────────
+def _now() -> str:
+    return datetime.now().strftime("%H:%M:%S")
 
 
-def sleep_until_next_quarter():
-    """صبر تا نزدیک‌ترین دقیقه مضرب 15 (00, 15, 30, 45)"""
+def _seconds_to_next_quarter() -> float:
+    """Seconds until the next :00, :15, :30, or :45 minute mark."""
     now = datetime.now()
+    next_minute = (now.minute // UPDATE_INTERVAL_MINUTES + 1) * UPDATE_INTERVAL_MINUTES
 
-    next_minute = (now.minute // 15 + 1) * 15
-
-    if next_minute == 60:
-        next_time = now.replace(
-            hour=(now.hour + 1) % 24,
-            minute=0,
-            second=0,
-            microsecond=0
-        )
+    if next_minute >= 60:
+        next_time = (now + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
     else:
-        next_time = now.replace(
-            minute=next_minute,
-            second=0,
-            microsecond=0
-        )
+        next_time = now.replace(minute=next_minute, second=0, microsecond=0)
 
-    sleep_seconds = (next_time - now).total_seconds()
-
-    if sleep_seconds > 0:
-        time.sleep(sleep_seconds)
+    return max(0.0, (next_time - now).total_seconds())
 
 
-def update(icon):
-    """به‌روزرسانی دقیق سر هر ربع ساعت"""
+def _build_title(price: float, yesterday: float, change: float) -> str:
+    arrow = "▲" if change > 0 else ("▼" if change < 0 else "•")
+    diff = price - yesterday
+    diff_str = f"{'+'if diff > 0 else ''}{diff:,.2f}"
+
+    lines = [
+        f"🗓 Yesterday: ${yesterday:,.2f}",
+        f"{'─' * 34}",
+        f"💰 BTC: ${price:,.2f}",
+        f"📊 Change: {arrow} {abs(change):.2f}%",
+    ]
+    if price != yesterday:
+        lines.append(f"💵 Diff: ${diff_str}")
+    lines.append(f"🕒 {_now()}")
+    return "\n".join(lines)
+
+
+def _color_for_change(change: float) -> tuple:
+    if change > 0.1:
+        return COLORS["up"]
+    if change < -0.1:
+        return COLORS["down"]
+    return COLORS["neutral"]
+
+
+# ── Update loop ───────────────────────────────────────────────────────────────
+def update(icon: Icon, stop_event: threading.Event) -> None:
+    """Aligned update loop: fires at :00, :15, :30, :45."""
     error_count = 0
 
-    # اولین اجرا → صبر تا اولین ربع ساعت
-    sleep_until_next_quarter()
+    # Wait until the first quarter-hour boundary
+    wait = _seconds_to_next_quarter()
+    print(f"[{_now()}] First update in {wait:.0f}s")
+    stop_event.wait(timeout=wait)
 
-    while True:
-        try:
-            price, yesterday_close, change_percent = get_price()
+    while not stop_event.is_set():
+        price, yesterday, change = get_price()
 
-            if price is not None and yesterday_close is not None:
-
-                # تعیین رنگ
-                if change_percent > 0.1:
-                    color = (0, 200, 0)      # سبز
-                elif change_percent < -0.1:
-                    color = (220, 0, 0)      # قرمز
-                else:
-                    color = (255, 200, 0)    # زرد
-
-                icon.icon = create_icon(color)
-
-                arrow = "▲" if change_percent > 0 else "▼" if change_percent < 0 else "•"
-
-                price_diff = price - yesterday_close
-                diff_sign = "+" if price_diff > 0 else ""
-
-                title_lines = [
-                    f"🗓 Yesterday: ${yesterday_close:,.2f}",
-                    f"----------------------------------",
-                    f"💰 BTC: ${price:,.2f}",
-                    f"📊 Change: {arrow} {abs(change_percent):.2f}%",
-                ]
-
-                if yesterday_close != price:
-                    title_lines.append(
-                        f"💵 Diff: {diff_sign}${price_diff:,.2f}"
-                    )
-
-                title_lines.append(
-                    f"🕒 {datetime.now().strftime('%H:%M:%S')}"
-                )
-
-                icon.title = "\n".join(title_lines)
-
-                error_count = 0
-
-            else:
-                error_count += 1
-                if error_count > 3:
-                    icon.icon = create_icon((255, 165, 0))
-                    icon.title = "⚠️ خطا در دریافت قیمت\nاینترنت را بررسی کنید"
-
-        except Exception as e:
-            print(f"Error in update loop: {e}")
+        if price is not None and yesterday is not None and change is not None:
+            icon.icon = create_icon(_color_for_change(change))
+            icon.title = _build_title(price, yesterday, change)
+            error_count = 0
+            print(f"[{_now()}] BTC ${price:,.2f} ({change:+.2f}%)")
+        else:
             error_count += 1
-            if error_count > 3:
-                icon.icon = create_icon((255, 165, 0))
-                icon.title = f"⚠️ خطا: {str(e)[:30]}..."
+            if error_count >= MAX_ERRORS_BEFORE_WARN:
+                icon.icon = create_icon(COLORS["error"])
+                icon.title = "⚠️ Price fetch failed\nCheck your internet connection"
 
-        # صبر تا ربع ساعت بعدی
-        sleep_until_next_quarter()
+        # Sleep until next quarter — interruptible by stop_event
+        stop_event.wait(timeout=_seconds_to_next_quarter())
 
 
-def on_exit(icon, item):
+# ── Entry point ───────────────────────────────────────────────────────────────
+def on_exit(icon: Icon, item, stop_event: threading.Event) -> None:
+    stop_event.set()
     icon.stop()
     sys.exit(0)
 
 
-def main():
+def main() -> None:
+    stop_event = threading.Event()
+
+    icon = Icon(
+        "btc_tracker",
+        create_icon(COLORS["loading"]),
+        title="BTC Tracker — waiting for next :15 min mark…",
+        menu=Menu(
+            MenuItem("Exit", lambda i, it: on_exit(i, it, stop_event))
+        ),
+    )
+
+    thread = threading.Thread(
+        target=update, args=(icon, stop_event), daemon=True
+    )
+    thread.start()
+
+    print(f"[{_now()}] ✅ BTC Tracker started — updates at :00 / :15 / :30 / :45")
     try:
-        icon = Icon(
-            "btc_tracker",
-            create_icon((128, 128, 128)),
-            title="BTC Tracker - Waiting for next 15m...",
-            menu=Menu(
-                MenuItem("خروج", on_exit)
-            )
-        )
-
-        update_thread = threading.Thread(
-            target=update,
-            args=(icon,),
-            daemon=True
-        )
-        update_thread.start()
-
-        print("✅ BTC Tracker started")
-        print("⏰ Updates at: 00 / 15 / 30 / 45")
         icon.run()
-
-    except Exception as e:
-        print(f"❌ Error starting application: {e}")
-        sys.exit(1)
+    except KeyboardInterrupt:
+        on_exit(icon, None, stop_event)
 
 
 if __name__ == "__main__":
